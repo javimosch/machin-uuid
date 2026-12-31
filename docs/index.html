@@ -58,7 +58,7 @@ timed loop. Blood driver built with its strongest flags (<code>--release --opt 3
 <h2>Why the v5 shape is a blowout</h2>
 <p>UUIDv5 is SHA-1 work, not table work. Machin's SHA-1 is implemented in pure MFL over raw memory
 (zero-copy, unsigned 32-bit word reads — a sign-extension bug here was caught by the RFC 9562 test vector).
-One single-block digest costs ~400&nbsp;ns on the bench machine vs ~4358&nbsp;ns for Blood's whole-op time.</p>
+One single-block digest costs ~400&nbsp;ns on the bench machine vs ~4400&nbsp;ns for Blood's whole-op time.</p>
 
 <h2>Fairness</h2>
 <ul>
