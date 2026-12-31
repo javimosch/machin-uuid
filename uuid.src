@@ -1,0 +1,710 @@
+// machin-uuid: RFC 9562 UUID + ULID parse/format — clean-room, bench driver
+// bit math note: hi/lo are u64 in i64 cells; values here stay below 2^63 in hi? no —
+// use ushr for right shifts. accumulation via addition of shifted parts is exact.
+
+// ---------- shared luts ----------
+func mkhexlut(lut) {
+    i := 0
+    while i < 256 { poke_u8(lut, i, 255); i = i + 1 }
+    i = 0
+    while i < 10 { poke_u8(lut, 48 + i, i); i = i + 1 }
+    i = 0
+    while i < 6 {
+        poke_u8(lut, 97 + i, 10 + i)
+        poke_u8(lut, 65 + i, 10 + i)
+        i = i + 1
+    }
+    return 0
+}
+// crockford decode lut
+func mkclut(lut) {
+    i := 0
+    while i < 256 { poke_u8(lut, i, 255); i = i + 1 }
+    // 0-9
+    i = 0
+    while i < 10 { poke_u8(lut, 48 + i, i); i = i + 1 }
+    // A-Z skipping I,L,O,U: values 10..31 in order
+    letters := "abcdefghjkmnpqrstvwxyz"
+    vals :=  "0123456789abcdefghjkmnpqrstvwxyz"
+    // crockford: A=10 B=11 C=12 D=13 E=14 F=15 G=16 H=17 J=18 K=19 M=20 N=21 P=22 Q=23 R=24 S=25 T=26 V=27 W=28 X=29 Y=30 Z=31
+    order := "ABCDEFGHJKMNPQRSTVWXYZ"
+    b := bytes(order)
+    v := 10
+    idx := 0
+    while idx < len(order) {
+        c := byte_at(b, idx)
+        poke_u8(lut, c, v)
+        poke_u8(lut, c + 32, v)
+        v = v + 1
+        idx = idx + 1
+    }
+        // crockford corrections per spec (match blood exactly): I/L -> 1, O -> 0, case-insensitive
+    poke_u8(lut, 73, 1)
+    poke_u8(lut, 105, 1)
+    poke_u8(lut, 76, 1)
+    poke_u8(lut, 108, 1)
+    poke_u8(lut, 79, 0)
+    poke_u8(lut, 111, 0)
+    return 0
+}
+
+// ---------- uuid parse (36 hyphenated / 32 simple / 38 braced / 45 urn) -> out16, ret 1 ok ----------
+
+// position-indexed contribution tables for ulid parse.
+// layout: 26 positions x 256 chars x pair of u64: [hi_contrib, lo_contrib] (16 bytes per entry)
+// tab index in BYTES: (pos*256 + c) * 16  / hi at +0, lo at +8
+// vtab: same indexing, single u64: 0 valid / 1 invalid
+func bswap64(x) {
+    r := 0
+    r = r + (x & 255) * (1 << 56)
+    r = r + (ushr(x, 8) & 255) * (1 << 48)
+    r = r + (ushr(x, 16) & 255) * (1 << 40)
+    r = r + (ushr(x, 24) & 255) * (1 << 32)
+    r = r + (ushr(x, 32) & 255) * (1 << 24)
+    r = r + (ushr(x, 40) & 255) * (1 << 16)
+    r = r + (ushr(x, 48) & 255) * 256
+    r = r + ushr(x, 56) & 255
+    return r
+}
+
+func ulid_parse(m, off, lut, out16) {
+    hi := 0
+    lo := 0
+    bad := 0
+    v := peek_u8(lut, peek_u8(m, off + 0))
+    if v == 255 { bad = 1 }
+    if v > 7 { bad = 1 }
+    hi = hi + v * 2305843009213693952
+    v := peek_u8(lut, peek_u8(m, off + 1))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 72057594037927936
+    v := peek_u8(lut, peek_u8(m, off + 2))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2251799813685248
+    v := peek_u8(lut, peek_u8(m, off + 3))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 70368744177664
+    v := peek_u8(lut, peek_u8(m, off + 4))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2199023255552
+    v := peek_u8(lut, peek_u8(m, off + 5))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 68719476736
+    v := peek_u8(lut, peek_u8(m, off + 6))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2147483648
+    v := peek_u8(lut, peek_u8(m, off + 7))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 67108864
+    v := peek_u8(lut, peek_u8(m, off + 8))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2097152
+    v := peek_u8(lut, peek_u8(m, off + 9))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 65536
+    v := peek_u8(lut, peek_u8(m, off + 10))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2048
+    v := peek_u8(lut, peek_u8(m, off + 11))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 64
+    v := peek_u8(lut, peek_u8(m, off + 12))
+    if v == 255 { bad = 1 }
+    hi = hi + v * 2
+    v = peek_u8(lut, peek_u8(m, off + 13))
+    if v == 255 { bad = 1 }
+    hi = hi + ushr(v, 4)
+    lo = lo + (v & 15) * 1152921504606846976
+    v = peek_u8(lut, peek_u8(m, off + 14))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 36028797018963968
+    v = peek_u8(lut, peek_u8(m, off + 15))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1125899906842624
+    v = peek_u8(lut, peek_u8(m, off + 16))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 35184372088832
+    v = peek_u8(lut, peek_u8(m, off + 17))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1099511627776
+    v = peek_u8(lut, peek_u8(m, off + 18))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 34359738368
+    v = peek_u8(lut, peek_u8(m, off + 19))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1073741824
+    v = peek_u8(lut, peek_u8(m, off + 20))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 33554432
+    v = peek_u8(lut, peek_u8(m, off + 21))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1048576
+    v = peek_u8(lut, peek_u8(m, off + 22))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 32768
+    v = peek_u8(lut, peek_u8(m, off + 23))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1024
+    v = peek_u8(lut, peek_u8(m, off + 24))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 32
+    v = peek_u8(lut, peek_u8(m, off + 25))
+    if v == 255 { bad = 1 }
+    lo = lo + v * 1
+    if bad == 1 { return 0 }
+    poke_i64(out16, 0, bswap64(hi))
+    poke_i64(out16, 8, bswap64(lo))
+    return 1
+}
+
+func mkpostab(tab, vtab) {
+    i := 0
+    while i < 26 * 256 {
+        poke_i64(tab, i * 16, 0)
+        poke_i64(tab, i * 16 + 8, 0)
+        poke_i64(vtab, i * 16, 1)
+        i = i + 1
+    }
+    alpha := bytes("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    lower := bytes("0123456789abcdefghjkmnpqrstvwxyz")
+    pos := 0
+    while pos < 26 {
+        v := 0
+        while v < 32 {
+            cu := byte_at(alpha, v)
+            cl := byte_at(lower, v)
+            hic := 0
+            loc := 0
+            if pos < 13 {
+                hic = v * (1 << (125 - 5 * pos - 64))
+            }
+            if pos == 13 {
+                hic = ushr(v, 4)
+                loc = (v & 15) * (1 << 60)
+            }
+            if pos > 13 {
+                loc = v * (1 << (125 - 5 * pos))
+            }
+            base := (pos * 256 + cu) * 16
+            poke_i64(tab, base, hic)
+            poke_i64(tab, base + 8, loc)
+            poke_i64(vtab, base, 0)
+            base = (pos * 256 + cl) * 16
+            poke_i64(tab, base, hic)
+            poke_i64(tab, base + 8, loc)
+            poke_i64(vtab, base, 0)
+            v = v + 1
+        }
+        pos = pos + 1
+    }
+}
+
+func uuid_parse(m, off, len, lut, out16) {
+    start := off
+    if len == 45 {
+        start = off + 9
+    }
+    if len == 38 {
+        start = off + 1
+    }
+    if len != 36 && len != 32 && len != 38 && len != 45 { return 0 }
+    if len == 36 || len == 38 || len == 45 {
+        // unrolled: validate hyphens then extract constant positions
+        if peek_u8(m, start + 8) != 45 { return 0 }
+        if peek_u8(m, start + 13) != 45 { return 0 }
+        if peek_u8(m, start + 18) != 45 { return 0 }
+        if peek_u8(m, start + 23) != 45 { return 0 }
+        bad := 0
+        h1 := peek_u8(lut, peek_u8(m, start + 0))
+        l1 := peek_u8(lut, peek_u8(m, start + 1))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 0, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 2))
+        l1 := peek_u8(lut, peek_u8(m, start + 3))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 1, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 4))
+        l1 := peek_u8(lut, peek_u8(m, start + 5))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 2, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 6))
+        l1 := peek_u8(lut, peek_u8(m, start + 7))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 3, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 9))
+        l1 := peek_u8(lut, peek_u8(m, start + 10))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 4, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 11))
+        l1 := peek_u8(lut, peek_u8(m, start + 12))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 5, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 14))
+        l1 := peek_u8(lut, peek_u8(m, start + 15))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 6, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 16))
+        l1 := peek_u8(lut, peek_u8(m, start + 17))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 7, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 19))
+        l1 := peek_u8(lut, peek_u8(m, start + 20))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 8, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 21))
+        l1 := peek_u8(lut, peek_u8(m, start + 22))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 9, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 24))
+        l1 := peek_u8(lut, peek_u8(m, start + 25))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 10, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 26))
+        l1 := peek_u8(lut, peek_u8(m, start + 27))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 11, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 28))
+        l1 := peek_u8(lut, peek_u8(m, start + 29))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 12, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 30))
+        l1 := peek_u8(lut, peek_u8(m, start + 31))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 13, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 32))
+        l1 := peek_u8(lut, peek_u8(m, start + 33))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 14, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 34))
+        l1 := peek_u8(lut, peek_u8(m, start + 35))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 15, h1 * 16 + l1)
+        if bad == 1 { return 0 }
+        return 1
+    }
+    // 32-char simple: unrolled constant positions
+    if len == 32 {
+        bad := 0
+        h1 := peek_u8(lut, peek_u8(m, start + 0))
+        l1 := peek_u8(lut, peek_u8(m, start + 1))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 0, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 2))
+        l1 := peek_u8(lut, peek_u8(m, start + 3))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 1, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 4))
+        l1 := peek_u8(lut, peek_u8(m, start + 5))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 2, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 6))
+        l1 := peek_u8(lut, peek_u8(m, start + 7))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 3, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 8))
+        l1 := peek_u8(lut, peek_u8(m, start + 9))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 4, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 10))
+        l1 := peek_u8(lut, peek_u8(m, start + 11))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 5, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 12))
+        l1 := peek_u8(lut, peek_u8(m, start + 13))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 6, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 14))
+        l1 := peek_u8(lut, peek_u8(m, start + 15))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 7, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 16))
+        l1 := peek_u8(lut, peek_u8(m, start + 17))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 8, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 18))
+        l1 := peek_u8(lut, peek_u8(m, start + 19))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 9, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 20))
+        l1 := peek_u8(lut, peek_u8(m, start + 21))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 10, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 22))
+        l1 := peek_u8(lut, peek_u8(m, start + 23))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 11, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 24))
+        l1 := peek_u8(lut, peek_u8(m, start + 25))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 12, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 26))
+        l1 := peek_u8(lut, peek_u8(m, start + 27))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 13, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 28))
+        l1 := peek_u8(lut, peek_u8(m, start + 29))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 14, h1 * 16 + l1)
+        h1 := peek_u8(lut, peek_u8(m, start + 30))
+        l1 := peek_u8(lut, peek_u8(m, start + 31))
+        if h1 == 255 || l1 == 255 { bad = 1 }
+        poke_u8(out16, 15, h1 * 16 + l1)
+        if bad == 1 { return 0 }
+        return 1
+    }
+    return 0
+}
+
+// ---------- uuid format ----------
+func uuid_fmt36(b16, out, hexc) {
+    pos := 0
+    bi := 0
+    while bi < 16 {
+        if bi == 4 || bi == 6 || bi == 8 || bi == 10 {
+            poke_u8(out, pos, 45)
+            pos = pos + 1
+        }
+        bb := peek_u8(b16, bi)
+        poke_u8(out, pos, peek_u8(hexc, ushr(bb, 4)))
+        poke_u8(out, pos + 1, peek_u8(hexc, bb & 15))
+        pos = pos + 2
+        bi = bi + 1
+    }
+    return 0
+}
+
+// ---------- ulid parse: 26 chars crockford -> out16 (big-endian), ret 1 ok ----------
+// decode into hi/lo u64 using exact bit placement; then write big-endian
+func ulid_parse_fast(m, off, tab, vtab, out16) {
+    hi := 0
+    lo := 0
+    bad := 0
+    idx := (off + 0)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (0 + c) * 16)
+    lo = lo + peek_i64(tab, (0 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (0 + c) * 16)
+    idx := (off + 1)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (256 + c) * 16)
+    lo = lo + peek_i64(tab, (256 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (256 + c) * 16)
+    idx := (off + 2)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (512 + c) * 16)
+    lo = lo + peek_i64(tab, (512 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (512 + c) * 16)
+    idx := (off + 3)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (768 + c) * 16)
+    lo = lo + peek_i64(tab, (768 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (768 + c) * 16)
+    idx := (off + 4)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (1024 + c) * 16)
+    lo = lo + peek_i64(tab, (1024 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (1024 + c) * 16)
+    idx := (off + 5)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (1280 + c) * 16)
+    lo = lo + peek_i64(tab, (1280 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (1280 + c) * 16)
+    idx := (off + 6)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (1536 + c) * 16)
+    lo = lo + peek_i64(tab, (1536 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (1536 + c) * 16)
+    idx := (off + 7)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (1792 + c) * 16)
+    lo = lo + peek_i64(tab, (1792 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (1792 + c) * 16)
+    idx := (off + 8)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (2048 + c) * 16)
+    lo = lo + peek_i64(tab, (2048 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (2048 + c) * 16)
+    idx := (off + 9)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (2304 + c) * 16)
+    lo = lo + peek_i64(tab, (2304 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (2304 + c) * 16)
+    idx := (off + 10)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (2560 + c) * 16)
+    lo = lo + peek_i64(tab, (2560 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (2560 + c) * 16)
+    idx := (off + 11)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (2816 + c) * 16)
+    lo = lo + peek_i64(tab, (2816 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (2816 + c) * 16)
+    idx := (off + 12)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (3072 + c) * 16)
+    lo = lo + peek_i64(tab, (3072 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (3072 + c) * 16)
+    idx := (off + 13)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (3328 + c) * 16)
+    lo = lo + peek_i64(tab, (3328 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (3328 + c) * 16)
+    idx := (off + 14)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (3584 + c) * 16)
+    lo = lo + peek_i64(tab, (3584 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (3584 + c) * 16)
+    idx := (off + 15)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (3840 + c) * 16)
+    lo = lo + peek_i64(tab, (3840 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (3840 + c) * 16)
+    idx := (off + 16)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (4096 + c) * 16)
+    lo = lo + peek_i64(tab, (4096 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (4096 + c) * 16)
+    idx := (off + 17)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (4352 + c) * 16)
+    lo = lo + peek_i64(tab, (4352 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (4352 + c) * 16)
+    idx := (off + 18)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (4608 + c) * 16)
+    lo = lo + peek_i64(tab, (4608 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (4608 + c) * 16)
+    idx := (off + 19)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (4864 + c) * 16)
+    lo = lo + peek_i64(tab, (4864 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (4864 + c) * 16)
+    idx := (off + 20)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (5120 + c) * 16)
+    lo = lo + peek_i64(tab, (5120 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (5120 + c) * 16)
+    idx := (off + 21)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (5376 + c) * 16)
+    lo = lo + peek_i64(tab, (5376 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (5376 + c) * 16)
+    idx := (off + 22)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (5632 + c) * 16)
+    lo = lo + peek_i64(tab, (5632 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (5632 + c) * 16)
+    idx := (off + 23)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (5888 + c) * 16)
+    lo = lo + peek_i64(tab, (5888 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (5888 + c) * 16)
+    idx := (off + 24)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (6144 + c) * 16)
+    lo = lo + peek_i64(tab, (6144 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (6144 + c) * 16)
+    idx := (off + 25)
+    c := peek_u8(m, idx)
+    hi = hi + peek_i64(tab, (6400 + c) * 16)
+    lo = lo + peek_i64(tab, (6400 + c) * 16 + 8)
+    bad = bad + peek_i64(vtab, (6400 + c) * 16)
+    if bad != 0 { return 0 }
+    poke_u8(out16, 0, ushr(hi, 56) & 255)
+    poke_u8(out16, 1, ushr(hi, 48) & 255)
+    poke_u8(out16, 2, ushr(hi, 40) & 255)
+    poke_u8(out16, 3, ushr(hi, 32) & 255)
+    poke_u8(out16, 4, ushr(hi, 24) & 255)
+    poke_u8(out16, 5, ushr(hi, 16) & 255)
+    poke_u8(out16, 6, ushr(hi, 8) & 255)
+    poke_u8(out16, 7, ushr(hi, 0) & 255)
+    poke_u8(out16, 8, ushr(lo, 56) & 255)
+    poke_u8(out16, 9, ushr(lo, 48) & 255)
+    poke_u8(out16, 10, ushr(lo, 40) & 255)
+    poke_u8(out16, 11, ushr(lo, 32) & 255)
+    poke_u8(out16, 12, ushr(lo, 24) & 255)
+    poke_u8(out16, 13, ushr(lo, 16) & 255)
+    poke_u8(out16, 14, ushr(lo, 8) & 255)
+    poke_u8(out16, 15, ushr(lo, 0) & 255)
+    return 1
+}
+// ---------- ulid format: 16 bytes big-endian -> 26 chars ----------
+func ulid_format(b16, out, calpha) {
+    hi := peek_u8(b16, 0) * 72057594037927936 + peek_u8(b16, 1) * 281474976710656 + peek_u8(b16, 2) * 1099511627776 + peek_u8(b16, 3) * 4294967296 + peek_u8(b16, 4) * 16777216 + peek_u8(b16, 5) * 65536 + peek_u8(b16, 6) * 256 + peek_u8(b16, 7)
+    lo := peek_u8(b16, 8) * 72057594037927936 + peek_u8(b16, 9) * 281474976710656 + peek_u8(b16, 10) * 1099511627776 + peek_u8(b16, 11) * 4294967296 + peek_u8(b16, 12) * 16777216 + peek_u8(b16, 13) * 65536 + peek_u8(b16, 14) * 256 + peek_u8(b16, 15)
+    // fully unrolled constant-shift extraction; hi bits cover chars 0..12, split char 13, lo chars 14..25
+    poke_u8(out, 0, peek_u8(calpha, ushr(hi, 61) & 31))
+    poke_u8(out, 1, peek_u8(calpha, ushr(hi, 56) & 31))
+    poke_u8(out, 2, peek_u8(calpha, ushr(hi, 51) & 31))
+    poke_u8(out, 3, peek_u8(calpha, ushr(hi, 46) & 31))
+    poke_u8(out, 4, peek_u8(calpha, ushr(hi, 41) & 31))
+    poke_u8(out, 5, peek_u8(calpha, ushr(hi, 36) & 31))
+    poke_u8(out, 6, peek_u8(calpha, ushr(hi, 31) & 31))
+    poke_u8(out, 7, peek_u8(calpha, ushr(hi, 26) & 31))
+    poke_u8(out, 8, peek_u8(calpha, ushr(hi, 21) & 31))
+    poke_u8(out, 9, peek_u8(calpha, ushr(hi, 16) & 31))
+    poke_u8(out, 10, peek_u8(calpha, ushr(hi, 11) & 31))
+    poke_u8(out, 11, peek_u8(calpha, ushr(hi, 6) & 31))
+    poke_u8(out, 12, peek_u8(calpha, ushr(hi, 1) & 31))
+    // char 13: hi bit0 in top bit, then lo bits 63..60
+    poke_u8(out, 13, peek_u8(calpha, (hi & 1) * 16 + (ushr(lo, 60) & 15)))
+    poke_u8(out, 14, peek_u8(calpha, ushr(lo, 55) & 31))
+    poke_u8(out, 15, peek_u8(calpha, ushr(lo, 50) & 31))
+    poke_u8(out, 16, peek_u8(calpha, ushr(lo, 45) & 31))
+    poke_u8(out, 17, peek_u8(calpha, ushr(lo, 40) & 31))
+    poke_u8(out, 18, peek_u8(calpha, ushr(lo, 35) & 31))
+    poke_u8(out, 19, peek_u8(calpha, ushr(lo, 30) & 31))
+    poke_u8(out, 20, peek_u8(calpha, ushr(lo, 25) & 31))
+    poke_u8(out, 21, peek_u8(calpha, ushr(lo, 20) & 31))
+    poke_u8(out, 22, peek_u8(calpha, ushr(lo, 15) & 31))
+    poke_u8(out, 23, peek_u8(calpha, ushr(lo, 10) & 31))
+    poke_u8(out, 24, peek_u8(calpha, ushr(lo, 5) & 31))
+    poke_u8(out, 25, peek_u8(calpha, lo & 31))
+    return 0
+}
+
+// ---------- sha1 over raw memory (two segments: ns16 + name) ----------
+func rol(x, c) {
+    return ((x << c) | ushr(x, 32 - c)) & 4294967295
+}
+
+// sha1 of concatenation of (m1,off1,len1)+(m2,off2,len2), 20-byte digest into out
+// len total small (< 512): single or double block fast path covers all uuid v5 uses
+func sha1_2(m1, off1, len1, m2, off2, len2, out, w) {
+    total := len1 + len2
+    // gather into padded message in w (u32 words x 80), first build bytes into a scratch pad
+    // pad: message bytes then 0x80 then zeros then 64-bit bitlen big-endian
+    // blocks: process 64 bytes at a time; total padded len multiple of 64
+    // simple correct approach: copy bytes into pad memory after w (offset 320*4=1280 bytes)
+    pad := w + 1280
+    i := 0
+    while i < len1 {
+        poke_u8(pad, i, peek_u8(m1, off1 + i))
+        i = i + 1
+    }
+    i = 0
+    while i < len2 {
+        poke_u8(pad, len1 + i, peek_u8(m2, off2 + i))
+        i = i + 1
+    }
+    poke_u8(pad, total, 128)
+    // zero rest up to end of final block
+    finlen := total + 1
+    rem := finlen % 64
+    zbytes := 0
+    if rem <= 56 {
+        zbytes = 56 - rem
+    } else {
+        zbytes = 120 - rem
+    }
+    i = 0
+    while i < zbytes {
+        poke_u8(pad, finlen + i, 0)
+        i = i + 1
+    }
+    lenpos := finlen + zbytes
+    // 64-bit big-endian bit length
+    bitlen := total * 8
+    j := 0
+    while j < 8 {
+        sh := (7 - j) * 8
+        poke_u8(pad, lenpos + j, ushr(bitlen, sh) & 255)
+        j = j + 1
+    }
+    endpos := lenpos + 8
+    h0 := 1732584193
+    h1 := 4023233417
+    h2 := 2562383102
+    h3 := 271733878
+    h4 := 3285377520
+    pos := 0
+    while pos < endpos {
+        // load 16 words big-endian
+        t := 0
+        while t < 16 {
+            b0 := peek_u8(pad, pos + t * 4)
+            b1 := peek_u8(pad, pos + t * 4 + 1)
+            b2 := peek_u8(pad, pos + t * 4 + 2)
+            b3 := peek_u8(pad, pos + t * 4 + 3)
+            poke_i32(w, t * 4, b0 * 16777216 + b1 * 65536 + b2 * 256 + b3)
+            t = t + 1
+        }
+        t = 16
+        while t < 80 {
+            x := peek_u32(w, (t - 3) * 4) ^ peek_u32(w, (t - 8) * 4) ^ peek_u32(w, (t - 14) * 4) ^ peek_u32(w, (t - 16) * 4)
+            poke_i32(w, t * 4, rol(x, 1))
+            t = t + 1
+        }
+        a := h0
+        b := h1
+        c := h2
+        d := h3
+        e := h4
+        t = 0
+        while t < 80 {
+            f := 0
+            k := 0
+            if t < 20 {
+                f = (b & c) | ((b ^ 4294967295) & d)
+                k = 1518500249
+            }
+            if t >= 20 && t < 40 {
+                f = b ^ c ^ d
+                k = 1859775393
+            }
+            if t >= 40 && t < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708
+            }
+            if t >= 60 {
+                f = b ^ c ^ d
+                k = 3395469782
+            }
+            tmp := (rol(a, 5) + f + e + k + peek_u32(w, t * 4)) & 4294967295
+            e = d
+            d = c
+            c = rol(b, 30)
+            b = a
+            a = tmp
+            t = t + 1
+        }
+        h0 = (h0 + a) & 4294967295
+        h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295
+        h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295
+        pos = pos + 64
+    }
+    // write digest big-endian
+    poke_u8(out, 0, ushr(h0, 24) & 255)
+    poke_u8(out, 1, ushr(h0, 16) & 255)
+    poke_u8(out, 2, ushr(h0, 8) & 255)
+    poke_u8(out, 3, h0 & 255)
+    poke_u8(out, 4, ushr(h1, 24) & 255)
+    poke_u8(out, 5, ushr(h1, 16) & 255)
+    poke_u8(out, 6, ushr(h1, 8) & 255)
+    poke_u8(out, 7, h1 & 255)
+    poke_u8(out, 8, ushr(h2, 24) & 255)
+    poke_u8(out, 9, ushr(h2, 16) & 255)
+    poke_u8(out, 10, ushr(h2, 8) & 255)
+    poke_u8(out, 11, h2 & 255)
+    poke_u8(out, 12, ushr(h3, 24) & 255)
+    poke_u8(out, 13, ushr(h3, 16) & 255)
+    poke_u8(out, 14, ushr(h3, 8) & 255)
+    poke_u8(out, 15, h3 & 255)
+    poke_u8(out, 16, ushr(h4, 24) & 255)
+    poke_u8(out, 17, ushr(h4, 16) & 255)
+    poke_u8(out, 18, ushr(h4, 8) & 255)
+    poke_u8(out, 19, h4 & 255)
+    return 0
+}
+
+// ---------- uuid v5: sha1(ns16 bytes + name bytes), first 16, version/variant bits ----------
+func uuid_v5(ns16, m2, off2, len2, out16, w) {
+    sha1_2(ns16, 0, 16, m2, off2, len2, out16, w)
+    b6 := peek_u8(out16, 6)
+    poke_u8(out16, 6, (b6 & 15) | 80)
+    b8 := peek_u8(out16, 8)
+    poke_u8(out16, 8, (b8 & 63) | 128)
+    return 0
+}

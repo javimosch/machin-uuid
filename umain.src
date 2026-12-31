@@ -1,0 +1,120 @@
+// bench driver: mirrors the blood uubench driver shapes exactly.
+// usage: uu <shape> <n> <uuidsfile> <ulidsfile>
+func main() {
+    args := args()
+    shape := "parse"
+    if len(args) > 1 { shape = args[1] }
+    n := 2000000
+    if len(args) > 2 { n = parse_int(args[2]) }
+    ufile := "/root/benchwork/uuids.txt"
+    if len(args) > 3 { ufile = args[3] }
+    lfile := "/root/benchwork/ulids.txt"
+    if len(args) > 4 { lfile = args[4] }
+
+    lut := alloc(256)
+    clut := alloc(256)
+    mkhexlut(lut)
+    mkclut(clut)
+    postab := alloc(26 * 256 * 16)
+    posvtab := alloc(26 * 256 * 16)
+    mkpostab(postab, posvtab)
+    hexc := alloc(16)
+    poke_bytes(hexc, 0, bytes("0123456789abcdef"))
+    calpha := alloc(32)
+    poke_bytes(calpha, 0, bytes("0123456789ABCDEFGHJKMNPQRSTVWXYZ"))
+    w := alloc(1280 + 2048)
+    // sha1 scratch pad region is inside w at +1280
+
+    // load uuid inputs into one big memory block: 1024 lines x 37 bytes
+    udata := read_file_bytes(ufile)
+    um := alloc(len(udata) + 8)
+    poke_bytes(um, 0, udata)
+    ldata := read_file_bytes(lfile)
+    lm := alloc(len(ldata) + 8)
+    poke_bytes(lm, 0, ldata)
+
+    out16 := alloc(16)
+    out36 := alloc(36)
+    out26 := alloc(26)
+    checksum := 0
+    timer0 := now_ms()
+    i := 0
+    if shape == "parse" {
+        while i < n {
+            idx := (i % 1024) * 37
+            r := uuid_parse(um, idx, 36, lut, out16)
+            if r == 0 { checksum = checksum + 1 }
+            hi := 0
+            j := 0
+            while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+            checksum = checksum ^ hi
+            i = i + 1
+        }
+    }
+    if shape == "roundtrip" {
+        while i < n {
+            idx := (i % 1024) * 37
+            r := uuid_parse(um, idx, 36, lut, out16)
+            uuid_fmt36(out16, out36, hexc)
+            r = uuid_parse(out36, 0, 36, lut, out16)
+            hi := 0
+            j := 0
+            while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+            checksum = checksum ^ hi
+            i = i + 1
+        }
+    }
+    if shape == "ulidparse" {
+        while i < n {
+            idx := (i % 1024) * 27
+            r := ulid_parse(lm, idx, clut, out16)
+            if r == 0 { checksum = checksum + 9999 }
+            hi := 0
+            j := 0
+            while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+            checksum = checksum ^ hi
+            i = i + 1
+        }
+    }
+    if shape == "ulidroundtrip" {
+        while i < n {
+            idx := (i % 1024) * 27
+            r := ulid_parse(lm, idx, clut, out16)
+            ulid_format(out16, out26, calpha)
+            r = ulid_parse(out26, 0, clut, out16)
+            hi := 0
+            j := 0
+            while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+            checksum = checksum ^ hi
+            i = i + 1
+        }
+    }
+    if shape == "v5" {
+        // ns_dns fixed; name = the uuid string bytes (36 chars) — same work as blood side
+        ns := alloc(16)
+        nshm := alloc(32)
+        poke_bytes(nshm, 0, bytes("6ba7b8109dad11d180b400c04fd430c8"))
+        j := 0
+        while j < 16 {
+            h2 := peek_u8(lut, peek_u8(nshm, j * 2))
+            l2 := peek_u8(lut, peek_u8(nshm, j * 2 + 1))
+            poke_u8(ns, j, h2 * 16 + l2)
+            j = j + 1
+        }
+        while i < n {
+            idx := (i % 1024) * 37
+            uuid_v5(ns, um, idx, 36, out16, w)
+            hi := 0
+            j = 0
+            while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+            checksum = checksum ^ hi
+            i = i + 1
+        }
+    }
+    t1 := now_ms()
+    ms := t1 - timer0
+    nsper := 0
+    if ms > 0 { nsper = ms * 1000000 / n }
+    println("shape", shape, "ns_per_op", nsper, "checksum", checksum, "ms", ms)
+    return 0
+}

@@ -1,0 +1,54 @@
+// stress oracle: mirrors blood uoracle output format exactly.
+// reads fuzz.txt lines, prints "i U:ok hi lo|rej L:ok hi lo|rej" per line.
+func main() {
+    args := args()
+    path := "fuzz.txt"
+    if len(args) > 1 { path = args[1] }
+    lut := alloc(256)
+    clut := alloc(256)
+    mkhexlut(lut)
+    mkclut(clut)
+    data := read_file_bytes(path)
+    m := alloc(len(data) + 64)
+    poke_bytes(m, 0, data)
+    out16 := alloc(16)
+    i := 0
+    idx := 0
+    total := len(data)
+    line := 0
+    while idx < total {
+        // find line end
+        start := idx
+        while idx < total && peek_u8(m, idx) != 10 { idx = idx + 1 }
+        ll := idx - start
+        idx = idx + 1
+        if ll > 0 {
+            ures := "rej"
+            r := uuid_parse(m, start, ll, lut, out16)
+            if r == 1 {
+                hi := 0
+                lo := 0
+                j := 0
+                while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+                j = 0
+                while j < 8 { lo = lo * 256 + peek_u8(out16, 8 + j); j = j + 1 }
+                ures = "ok " + str(hi) + " " + str(lo)
+            }
+            lres := "rej"
+            if ll == 26 {
+                r = ulid_parse(m, start, clut, out16)
+                if r == 1 {
+                    hi := 0
+                    lo := 0
+                    j := 0
+                    while j < 8 { hi = hi * 256 + peek_u8(out16, j); j = j + 1 }
+                    j = 0
+                    while j < 8 { lo = lo * 256 + peek_u8(out16, 8 + j); j = j + 1 }
+                    lres = "ok " + str(hi) + " " + str(lo)
+                }
+            }
+            print(line, "U:" + ures, "L:" + lres + "\n")
+            line = line + 1
+        }
+    }
+}

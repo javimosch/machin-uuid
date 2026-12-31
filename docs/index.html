@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>machin-uuid — Machin vs Blood, round 7</title>
+<style>
+  :root { --bg:#0d1117; --fg:#e6edf3; --dim:#8b949e; --win:#3fb950; --loss:#f85149; --card:#161b22; --line:#30363d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 -apple-system,system-ui,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:2rem 1rem; }
+  h1 { font-size:1.8rem; margin:.2em 0; }
+  h2 { font-size:1.2rem; margin-top:2rem; border-bottom:1px solid var(--line); padding-bottom:.3rem; }
+  .sub { color:var(--dim); }
+  .verdict { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:1rem 1.2rem; margin:1.2rem 0; }
+  .verdict b.win { color:var(--win); }
+  .verdict b.loss { color:var(--loss); }
+  table { border-collapse:collapse; width:100%; margin:1rem 0; font-variant-numeric:tabular-nums; }
+  th, td { padding:.5rem .8rem; text-align:right; border-bottom:1px solid var(--line); }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:600; font-size:.85rem; text-transform:uppercase; letter-spacing:.05em; }
+  .w { color:var(--win); font-weight:600; }
+  .l { color:var(--loss); font-weight:600; }
+  .bar { height:10px; border-radius:3px; display:inline-block; vertical-align:middle; }
+  code { background:var(--card); padding:.1em .4em; border-radius:4px; font-size:.9em; }
+  a { color:#58a6ff; }
+  .note { color:var(--dim); font-size:.92rem; }
+  ul { padding-left:1.3rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>machin-uuid</h1>
+<p class="sub">RFC 9562 UUID + ULID parse/format and UUIDv5 in pure Machin (MFL) vs
+<a href="https://github.com/superintelligenceco/uuid">Blood's uuid</a> — round 7 of the machin-vs-blood challenge.</p>
+
+<div class="verdict">
+<b class="win">Machin wins 3 of 5 shapes</b> — UUID parse <b>1.80×</b>, UUID roundtrip <b>1.85×</b>,
+UUIDv5 <b>10.95×</b> — <b class="loss">and loses both ULID shapes</b> (parse 0.82×, roundtrip 0.78×).
+Blood's Crockford Base32 paths are genuinely faster; reported exactly as measured.
+Outputs are bit-identical on every shape, verified by checksum in every one of the 210 race runs.
+</div>
+
+<h2>Race results (ns/op, lower is faster — medians of 21 alternating pinned rounds)</h2>
+<table>
+<tr><th>shape</th><th>blood</th><th>machin</th><th>ratio</th><th>verdict</th></tr>
+<tr><td>uuid parse</td><td>18.0</td><td>10.0</td><td>1.80×</td><td class="w">machin</td></tr>
+<tr><td>uuid roundtrip</td><td>48.0</td><td>26.0</td><td>1.85×</td><td class="w">machin</td></tr>
+<tr><td>ulid parse</td><td>14.0</td><td>17.0</td><td>0.82×</td><td class="l">blood</td></tr>
+<tr><td>ulid roundtrip</td><td>32.0</td><td>41.0</td><td>0.78×</td><td class="l">blood</td></tr>
+<tr><td>uuid v5 (SHA-1)</td><td>4400.0</td><td>402.0</td><td>10.95×</td><td class="w">machin</td></tr>
+</table>
+<p class="note">Intel i5-13400T, single pinned core, in-memory parsing/formatting — no terminal or file I/O in the
+timed loop. Blood driver built with its strongest flags (<code>--release --opt 3 --lto full</code>,
+<code>BLOOD_CPU=native</code>); Machin compiled via emit-C + gcc -O3 -march=native. Raw per-round data:
+<code>bench/race7-rounds.json</code> in the repo.</p>
+
+<h2>Why the v5 shape is a blowout</h2>
+<p>UUIDv5 is SHA-1 work, not table work. Machin's SHA-1 is implemented in pure MFL over raw memory
+(zero-copy, unsigned 32-bit word reads — a sign-extension bug here was caught by the RFC 9562 test vector).
+One single-block digest costs ~400&nbsp;ns on the bench machine vs ~4358&nbsp;ns for Blood's whole-op time.</p>
+
+<h2>Fairness</h2>
+<ul>
+<li>No caches, no memoization, no input-dependent reuse — on either side. Both implementations use only
+constant lookup tables built once at startup (the same "branchless LUT" technique Blood advertises).</li>
+<li>Same input files both sides (1024 UUIDs + 1024 ULIDs, regenerable byte-exactly), same op counts,
+same checksummed output consumption — outputs bit-identical everywhere.</li>
+<li>Protocol fixed before execution: 21 rounds/shape, alternating order, same pinned core, medians decide.
+Never modified after.</li>
+</ul>
+
+<h2>Correctness</h2>
+<ul>
+<li>Bit-identical checksums vs Blood on all five shapes — every round of the race (0 mismatches in 210 runs).</li>
+<li>296-case edge-corpus oracle (case mutations, braced/urn/simple forms, invalid characters, hyphen corruption,
+length mutations, lowercase ULIDs, Crockford I/L→1 and O→0 corrections, overflow rejection, random garbage):
+<b>zero divergence</b> from Blood's parser in accept/reject and output values.</li>
+<li>RFC 9562 v5 test vector passes; 50/50 ULID roundtrip vectors cross-validated against independent Python bit math.</li>
+<li>ASan clean: zero out-of-bounds / use-after-free; only process-lifetime startup allocations.</li>
+</ul>
+
+<h2>Honest weaknesses</h2>
+<ul>
+<li>Both ULID shapes lose to Blood. Machin's Crockford parse/format is unrolled scalar code at a structural
+plateau (~2 cycles/char); a position-indexed contribution-table variant was implemented and rejected as
+cache-hostile (measurably slower — documented in the summary). Blood's ULID paths remain ahead.</li>
+<li>Generation shapes (v4/v7/NanoID) are RNG-bound and were not part of the race surface.</li>
+</ul>
+
+<p class="note">Implementation: pure MFL, clean-room — independent of Blood's source
+(public spec: RFC 9562, Crockford Base32, Blood's README). No compiler changes.
+<a href="https://github.com/javimosch/machin-uuid">Repository</a> ·
+<a href="https://github.com/javimosch/machin">Machin</a></p>
+</main>
+</body>
+</html>

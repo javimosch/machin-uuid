@@ -1,0 +1,107 @@
+// kernel test: uuid hex parse+format throughput
+// decisive work: 36-char hyphenated hex -> 16 bytes (LUT) -> back to hex
+
+func main() {
+    s := "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+    n := len(s)
+    m := alloc(64)
+    poke_bytes(m, 0, bytes(s))
+    // hex value lut
+    lut := alloc(256)
+    i := 0
+    while i < 256 { poke_u8(lut, i, 255); i = i + 1 }
+    i = 0
+    while i < 10 { poke_u8(lut, 48 + i, i); i = i + 1 }
+    i = 0
+    while i < 6 {
+        poke_u8(lut, 97 + i, 10 + i)
+        poke_u8(lut, 65 + i, 10 + i)
+        i = i + 1
+    }
+    hexd := "0123456789abcdef"
+    hm := alloc(16)
+    poke_bytes(hm, 0, bytes(hexd))
+    bytes := alloc(16)
+    out := alloc(36)
+    iters := 2000000
+    // warmup
+    k := 0
+    while k < 100000 {
+        // parse
+        bi := 0
+        pos := 0
+        while pos < 36 {
+            c := peek_u8(m, pos)
+            if c != 45 {
+                hi := peek_u8(lut, c)
+                c2 := peek_u8(m, pos + 1)
+                lo := peek_u8(lut, c2)
+                poke_u8(bytes, bi, hi * 16 + lo)
+                bi = bi + 1
+                pos = pos + 2
+            } else {
+                pos = pos + 1
+            }
+        }
+        // format
+        pos = 0
+        bi = 0
+        while bi < 16 {
+            if bi == 4 || bi == 6 || bi == 8 || bi == 10 {
+                poke_u8(out, pos, 45)
+                pos = pos + 1
+            }
+            b := peek_u8(bytes, bi)
+            poke_u8(out, pos, peek_u8(hm, b / 16))
+            poke_u8(out, pos + 1, peek_u8(hm, b - b / 16 * 16))
+            pos = pos + 2
+            bi = bi + 1
+        }
+        k = k + 1
+    }
+    t0 := now_ms()
+    k = 0
+    while k < iters {
+        bi := 0
+        pos := 0
+        while pos < 36 {
+            c := peek_u8(m, pos)
+            if c != 45 {
+                hi := peek_u8(lut, c)
+                c2 := peek_u8(m, pos + 1)
+                lo := peek_u8(lut, c2)
+                poke_u8(bytes, bi, hi * 16 + lo)
+                bi = bi + 1
+                pos = pos + 2
+            } else {
+                pos = pos + 1
+            }
+        }
+        pos = 0
+        bi = 0
+        while bi < 16 {
+            if bi == 4 || bi == 6 || bi == 8 || bi == 10 {
+                poke_u8(out, pos, 45)
+                pos = pos + 1
+            }
+            b := peek_u8(bytes, bi)
+            poke_u8(out, pos, peek_u8(hm, b / 16))
+            poke_u8(out, pos + 1, peek_u8(hm, b - b / 16 * 16))
+            pos = pos + 2
+            bi = bi + 1
+        }
+        k = k + 1
+    }
+    t1 := now_ms()
+    ns := (t1 - t0) * 1000000 / iters
+    print("parse+format ns_per_op", ns, "ms", t1 - t0)
+    // verify output correctness
+    // verify: print bytes of out as decimal
+    v := 0
+    while v < 36 {
+        print(peek_u8(out, v))
+        v = v + 1
+    }
+    println("done")
+    return 0
+}

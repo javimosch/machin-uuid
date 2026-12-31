@@ -1,0 +1,44 @@
+namespace uoracle
+
+fn load_lines(path: str) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let out: Vec<str> = Vec.with_capacity(1024u64)
+    let at: u64 = 0u64
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        if end > start {
+            out.push(std.bytes.to_str(src[start..end])?)
+        }
+        at = end + 1u64
+    }
+    return out
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let inputs = load_lines("/root/benchwork/fuzz.txt")?
+        let i = 0u64
+        while i < inputs.len() {
+            let s = inputs[i]
+            let ures = try {
+                let u = uuid.Uuid.parse(s)?
+                let uhi = u.hi
+                let ulo = u.lo
+                "ok $uhi $ulo"
+            } catch {
+                _ => "rej"
+            }
+            let lres = try {
+                let l = uuid.Ulid.parse(s)?
+                let lhi = l.hi
+                let llo = l.lo
+                "ok $lhi $llo"
+            } catch {
+                _ => "rej"
+            }
+            std.sys.Stdio.write_out("$i U:$ures L:$lres\n")?
+            i = i + 1u64
+        }
+    }
+}
